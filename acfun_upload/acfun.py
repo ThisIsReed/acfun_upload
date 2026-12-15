@@ -11,6 +11,9 @@ from urllib.parse import urljoin
 import requests
 
 
+MAX_PARTS = 10
+
+
 class AcFun(object):
     def __init__(self):
         self.session = requests.session()
@@ -35,19 +38,20 @@ class AcFun(object):
 
     def login(self, username: str, password: str):
         r = self.session.post(
-            url = self.LOGIN_URL,
-            data = {
+            url=self.LOGIN_URL,
+            data={
                 'username': username,
                 'password': password,
                 'key': '',
-                'captcha': ''
-            }
+                'captcha': '',
+            },
+            timeout=15,
+            allow_redirects=False,
         )
-        if r.json()['result'] == 0:
-            self.log('登陆成功')
-        else:
-            self.log("账号密码错误")
-            os._exit(0)
+        r.raise_for_status()
+        if r.is_redirect or r.json().get("result") != 0:
+            raise RuntimeError("AcFun 登录失败，请检查凭据或在网页完成账号验证")
+        self.log("登录成功")
 
     def get_token(self, filename: str, filesize: int) -> tuple:
         r = self.session.post(
@@ -62,7 +66,7 @@ class AcFun(object):
         return response["taskId"], response["token"], response["uploadConfig"]["partSize"]
 
     def upload_chunk(self, block: bytes, fragment_id: int, upload_token: str):
-        for _ in range(3):
+        for attempt in range(1, 4):
             r = requests.post(
                 url=self.FRAGMENT_URL,
                 params={
@@ -74,8 +78,8 @@ class AcFun(object):
             if r.json()["result"] == 1:
                 self.log(f"分块{fragment_id+1}上传成功")
                 return
-            else:
-                self.log(f"分块{fragment_id+1}上传失败，重试第{_+1}次", r.text)
+            self.log(f"分块{fragment_id+1}上传失败（第 {attempt} 次）")
+        raise RuntimeError(f"视频分块 {fragment_id+1} 上传失败")
 
     def complete(self, fragment_count: int, upload_token: str):
         r = requests.post(
@@ -149,23 +153,95 @@ class AcFun(object):
         ):
         """传入已完成分块合并的 task_id，从创建视频记录继续投稿。"""
 
-        file_name = os.path.basename(file_path)
-        if task_id is None:
-            file_size = os.path.getsize(file_path)
-            task_id, token, part_size = self.get_token(file_name, file_size)
-            fragment_count = ceil(file_size / part_size)
-            self.log(f"{file_name} 开始上传, 一共{fragment_count}个分块")
-            with open(file_path, "rb") as f:
-                for fragment_id in range(fragment_count):
-                    chunk_data = f.read(part_size)
-                    if not chunk_data:
-                        break
-                    self.upload_chunk(chunk_data, fragment_id, token)
-            self.complete(fragment_count, token)
-
-        video_id = self.create_video(task_id, file_name)
+        video_id = self.upload_video(file_path, task_id=task_id)
         self.submit_douga(video_id, title, channel_id, cover, desc, tags,
                           creation_type, originalLinkUrl)
+
+    def upload_video(self, file_path: str, *, task_id=None) -> int:
+        """上传单个文件并返回视频 ID。传入已合并的 task_id 时继续创建视频。"""
+        file_name = os.path.basename(file_path)
+        if task_id is None:
+            with open(file_path, "rb") as video:
+                file_size = os.fstat(video.fileno()).st_size
+                if not file_size:
+                    raise ValueError(f"视频文件为空：{file_path}")
+                task_id, token, part_size = self.get_token(file_name, file_size)
+                fragment_count = ceil(file_size / part_size)
+                self.log(f"{file_name} 开始上传, 一共{fragment_count}个分块")
+                for fragment_id in range(fragment_count):
+                    size = min(part_size, file_size - fragment_id * part_size)
+                    block = video.read(size)
+                    if len(block) != size:
+                        raise RuntimeError(f"视频文件在上传时发生变化：{file_path}")
+                    self.upload_chunk(block, fragment_id, token)
+            self.complete(fragment_count, token)
+        return self.create_video(task_id, file_name)
+
+    def create_multipart_douga(
+        self,
+        parts,
+        title: str,
+        channel_id: int,
+        cover: str,
+        desc: str = "",
+        tags=None,
+        creation_type: int = 1,
+        originalLinkUrl: str = "",
+    ):
+        """按 (文件路径, 分 P 标题) 的输入顺序上传，返回单个稿件的 AC 号。"""
+        parts = self._normalize_parts(parts)
+        for path in [path for path, _ in parts] + [cover]:
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"找不到文件：{path}")
+            if not os.path.getsize(path):
+                raise ValueError(f"文件为空：{path}")
+
+        video_parts = []
+        for number, (path, part_title) in enumerate(parts, start=1):
+            self.log(f"开始处理 P{number}：{part_title}")
+            video_id = self.upload_video(path)
+            self.log(f"P{number} 视频 ID：{video_id}")
+            video_parts.append((video_id, part_title))
+        return self.submit_multipart_douga(
+            video_parts, title, channel_id, cover, desc, tags, creation_type,
+            originalLinkUrl,
+        )
+
+    def submit_multipart_douga(
+        self,
+        parts,
+        title: str,
+        channel_id: int,
+        cover: str,
+        desc: str = "",
+        tags=None,
+        creation_type: int = 1,
+        originalLinkUrl: str = "",
+    ):
+        """按 (已创建的视频 ID, 分 P 标题) 的输入顺序提交一个稿件。"""
+        video_infos = []
+        for video_id, part_title in self._normalize_parts(parts):
+            if not re.fullmatch(r"[1-9][0-9]*", str(video_id)):
+                raise ValueError(f"无效的视频 ID：{video_id}")
+            video_infos.append({"videoId": video_id, "title": part_title})
+        tags = [] if tags is None else tags
+        return self._submit_douga(
+            video_infos, title, channel_id, cover, desc, tags, creation_type,
+            originalLinkUrl,
+        )
+
+    @staticmethod
+    def _normalize_parts(parts):
+        parts = list(parts)
+        if not 1 <= len(parts) <= MAX_PARTS:
+            raise ValueError(f"稿件需包含 1 至 {MAX_PARTS} 个分 P")
+        normalized = []
+        for number, (source, title) in enumerate(parts, start=1):
+            title = title or f"P{number}"
+            if len(title.encode("utf-16-le")) // 2 > 45:
+                raise ValueError(f"P{number} 标题超过 45 字符")
+            normalized.append((source, title))
+        return normalized
 
     def submit_douga(
         self,
@@ -179,6 +255,15 @@ class AcFun(object):
         originalLinkUrl: str = "",
     ):
         """上传封面并用已创建的视频 ID 提交稿件。"""
+        self._submit_douga(
+            [{"videoId": video_id, "title": title}], title, channel_id, cover,
+            desc, tags, creation_type, originalLinkUrl,
+        )
+
+    def _submit_douga(
+        self, video_infos, title, channel_id, cover, desc, tags, creation_type,
+        originalLinkUrl,
+    ):
         data = {
             "title": title,
             "description": desc,
@@ -186,7 +271,7 @@ class AcFun(object):
             "creationType": creation_type,
             "channelId": channel_id,
             "coverUrl": self.cover(cover),
-            "videoInfos": json.dumps([{"videoId": video_id, "title": title}]),
+            "videoInfos": json.dumps(video_infos),
             "isJoinUpCollege": "0",
         }
         if creation_type == 1:
@@ -199,6 +284,7 @@ class AcFun(object):
         if not douga_id:
             raise RuntimeError("AcFun createDouga 响应缺少稿件 ID，请先检查稿件管理")
         self.log(f"视频投稿成功！AC号：{douga_id}")
+        return douga_id
 
     def cover(self, image_path: str):
         """上传封面并返回 AcFun 分配的地址，需登录。"""
